@@ -93,3 +93,21 @@ otadata is at 0xe000. Never assume app0 remains active after wireless updates,
 and preserve NVS and the bootloader. The standard WLED OTA route is preferable
 when responsive. No protected factory binary or private configuration is part
 of this source contribution.
+
+## Fork maintenance and updates
+
+The Hampton Bay source branch on the personal WLED fork is `hamptonbay`.
+The `Hampton Bay firmware candidates` Actions workflow builds the current
+branch on push or manual dispatch; its daily check fetches the most recent
+stable release from the official wled/WLED repository. If the release is
+newer than the board source, it attempts a merge in the disposable CI
+checkout and builds the dedicated environment. An incompatible merge,
+failed compile, or failed firmware validation produces no artifact. The
+workflow never pushes merges upstream or installs firmware.
+
+Candidate artifacts contain the OTA app and SHA-256 manifest. They are not
+automatically published as tested releases. Download a candidate from
+Actions, test it on a bench controller, and use WLED's normal OTA interface
+to install the verified Hampton Bay app. Generic WLED release binaries do
+not contain the necessary board logic. No credentials, factory dumps, or
+per-device flash backups are needed for CI.

@@ -1,0 +1,152 @@
+name: Hampton Bay firmware candidates
+
+on:
+  push:
+    branches:
+      - hamptonbay
+  workflow_dispatch:
+    inputs:
+      upstream_latest:
+        description: Try merging the latest stable WLED release before building
+        type: boolean
+        default: false
+  schedule:
+    - cron: '23 4 * * *' # Daily 04:23 UTC; skip already built releases
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: hamptonbay-firmware
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build SQHDK03-15PSL OTA candidate
+    if: github.repository == 'JustinCredibuilt/WLED'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      BUILD_ENV: hamptonbay_sqhdk03_15psl
+      FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+    steps:
+      - name: Check out Hampton Bay source
+        uses: actions/checkout@v4
+        with:
+          ref: hamptonbay
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Select source and check for a new stable release
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TRY_UPSTREAM: ${{ github.event_name == 'schedule' || inputs.upstream_latest }}
+          EVENT: ${{ github.event_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          board_sha=$(git rev-parse HEAD)
+          upstream_tag=board-source
+          upstream_sha=none
+          if [[ "$TRY_UPSTREAM" == true ]]; then
+            upstream_tag=$(gh api repos/wled/WLED/releases/latest --jq .tag_name)
+            [[ "$upstream_tag" =~ ^[A-Za-z0-9._-]+$ ]]
+            git check-ref-format "refs/tags/$upstream_tag"
+            git fetch --no-tags https://github.com/wled/WLED.git "refs/tags/$upstream_tag"
+            upstream_sha=$(git rev-parse 'FETCH_HEAD^{commit}')
+            if git merge-base --is-ancestor "$upstream_sha" HEAD; then
+              echo "Latest stable release $upstream_tag is already contained in this board source." >> "$GITHUB_STEP_SUMMARY"
+              if [[ "$EVENT" == schedule ]]; then
+                echo "build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            else
+              artifact="hamptonbay-$upstream_tag-${upstream_sha:0:8}-${board_sha:0:8}"
+              existing=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/artifacts" -f name="$artifact" --jq '[.artifacts[] | select(.expired == false)] | length')
+              if [[ "$EVENT" == schedule && "$existing" != 0 ]]; then
+                echo "Candidate already built for $upstream_tag." >> "$GITHUB_STEP_SUMMARY"
+                echo "build=false" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+              git config user.name "Hampton Bay CI"
+              git config user.email "agent@example.invalid"
+              # Never push this merge. Conflicts stop the candidate build for review.
+              git merge --no-edit --no-ff "$upstream_sha"
+            fi
+          fi
+          artifact="hamptonbay-$upstream_tag-${upstream_sha:0:8}-${board_sha:0:8}"
+          echo "build=true" >> "$GITHUB_OUTPUT"
+          echo "artifact=$artifact" >> "$GITHUB_OUTPUT"
+          echo "board_sha=$board_sha" >> "$GITHUB_OUTPUT"
+          echo "upstream_tag=$upstream_tag" >> "$GITHUB_OUTPUT"
+          echo "upstream_sha=$upstream_sha" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Node.js
+        if: steps.source.outputs.build == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - name: Set up Python
+        if: steps.source.outputs.build == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - name: Install pinned platform dependencies
+        if: steps.source.outputs.build == 'true'
+        run: |
+          python -m pip install -r requirements.txt
+          python -m pip install esptool==5.7.0
+      - name: Compile the custom board
+        if: steps.source.outputs.build == 'true'
+        run: |
+          npm ci
+          npm run build
+          pio run -e "$BUILD_ENV"
+      - name: Verify and package OTA image
+        if: steps.source.outputs.build == 'true'
+        env:
+          BOARD_SHA: ${{ steps.source.outputs.board_sha }}
+          UPSTREAM_TAG: ${{ steps.source.outputs.upstream_tag }}
+          UPSTREAM_SHA: ${{ steps.source.outputs.upstream_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          img=".pio/build/$BUILD_ENV/firmware.bin"
+          mkdir -p candidate
+          python -m esptool --chip esp32c6 image-info "$img" | tee candidate/image-info.txt
+          grep -E 'Checksum:.*\(valid\)' candidate/image-info.txt
+          grep -E 'Validation hash:.*\(valid\)' candidate/image-info.txt
+          python - <<'PY'
+          import hashlib, json, os, pathlib, shutil, subprocess
+          source=pathlib.Path(".pio/build")/os.environ["BUILD_ENV"]/"firmware.bin"
+          data=source.read_bytes()
+          assert 0 < len(data) <= 0x180000, "App exceeds 4MB OTA slot"
+          # The per-board OTA release name must survive upstream merges.
+          assert b"HAMPTON_BAY_C6_HANDSHAKE_BENCH\x00" in data[:1024], "Wrong release metadata"
+          target=pathlib.Path("candidate/HamptonBay-WLED-OTA.bin")
+          shutil.copyfile(source, target)
+          (target.parent/"manifest.json").write_text(json.dumps({
+            "model":"SQHDK03-15PSL / WWL02_V1.1",
+            "board_commit":os.environ["BOARD_SHA"],
+            "upstream_tag":os.environ["UPSTREAM_TAG"],
+            "upstream_commit":os.environ["UPSTREAM_SHA"],
+            "build_commit":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
+            "sha256":hashlib.sha256(data).hexdigest(),
+            "bytes":len(data),
+            "status":"CI build candidate; hardware validation required before use"
+          }, indent=2)+"\n")
+          PY
+          (cd candidate && sha256sum HamptonBay-WLED-OTA.bin > SHA256SUMS.txt)
+          echo 'Hampton Bay OTA candidate built; hardware validation still required. Never use a generic firmware or flash automatically.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload candidate for review
+        if: steps.source.outputs.build == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.source.outputs.artifact }}
+          path: candidate/
+          if-no-files-found: error
+          retention-days: 90
