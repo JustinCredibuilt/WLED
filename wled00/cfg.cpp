@@ -379,6 +379,9 @@ bool deserializeConfig(JsonObject doc, bool fromFS) {
       if (Bus::isPWM(dataType) || Bus::isOnOff(dataType)) count = 1;
       busConfigs.emplace_back(dataType, defPin, start, count);
       busConfigs.back().colorOrder = DEFAULT_LED_COLOR_ORDER;
+#ifdef WLED_BOARD_HAMPTON_BAY
+      HamptonBayBoard::applyBusProfile(busConfigs.back());
+#endif
       resolveBusConfigLayout(busConfigs.back());
       doInitBusses = true;  // finalization done in beginStrip()
     }

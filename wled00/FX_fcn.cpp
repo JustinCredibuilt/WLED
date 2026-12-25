@@ -1329,6 +1329,9 @@ uint32_t Segment::color_from_palette(uint16_t i, bool mapping, bool moving, uint
 
 //do not call this method from system context (network callback)
 void WS2812FX::finalizeInit() {
+#ifdef WLED_BOARD_HAMPTON_BAY
+  HamptonBayBoard::configureBuses(busConfigs);
+#endif
   //reset segment runtimes
   restartRuntime();
 
@@ -1422,6 +1425,7 @@ void WS2812FX::updatePixelBuffer() {
   // This saves N*4 bytes of heap (e.g. 1200B for 300 LEDs, 2000B for 500 LEDs).
   #else
   uint32_t requiredMem = getLengthTotal() * sizeof(uint32_t);
+  if (requiredMem == 0) return; // An empty strip needs no framebuffer.
   // use PSRAM if available: there is no measurable perfomance impact between PSRAM and DRAM on S2/S3 with QSPI PSRAM for this buffer
   _pixels = static_cast<uint32_t*>(allocate_buffer(requiredMem, BFRALLOC_ENFORCE_PSRAM | BFRALLOC_NOBYTEACCESS | BFRALLOC_CLEAR));
   DEBUG_PRINTF_P("strip buffer size: %uB\n", requiredMem);
@@ -1908,6 +1912,7 @@ void WS2812FX::blendSegment(const Segment &topSegment) const {
 void WS2812FX::show() {
   #ifndef WLED_DISABLE_GLOBAL_PIXELBUFFER
   if (!_pixels) {
+    if (getLengthTotal() == 0) return; // No attached LEDs, not a RAM failure.
     DEBUGFX_PRINTLN("Error: no _pixels!");
     errorFlag = ERR_NORAM;
     return; // no pixels allocated, nothing to show

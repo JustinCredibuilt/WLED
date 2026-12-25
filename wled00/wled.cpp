@@ -87,6 +87,9 @@ void WLED::loop()
   handleImprovWifiScan();
   handleNotifications();
   handleTransitions();
+#ifdef WLED_BOARD_HAMPTON_BAY
+  HamptonBayBoard::service();
+#endif
   #ifdef WLED_ENABLE_DMX
   handleDMXOutput();
   #endif
@@ -400,6 +403,9 @@ void WLED::setup()
   delay(WLED_BOOTUPDELAY); // delay to let voltage stabilize, helps with boot issues on some setups
   #endif
   Serial.begin(115200);
+  #ifdef WLED_BOARD_HAMPTON_BAY
+  HamptonBayBoard::begin();
+  #endif
   #if !ARDUINO_USB_CDC_ON_BOOT
   Serial.setTimeout(50);  // this causes troubles on new MCUs that have a "virtual" USB Serial (HWCDC)
   #else
@@ -648,6 +654,9 @@ void WLED::setup()
 
 void WLED::beginStrip()
 {
+#ifdef WLED_BOARD_HAMPTON_BAY
+  HamptonBayBoard::prepareBootState();
+#endif
   // Initialize NeoPixel Strip and button
   strip.setTransition(0); // temporarily prevent transitions to reduce segment copies
   strip.finalizeInit(); // busses created during deserializeConfig() if config existed

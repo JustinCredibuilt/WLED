@@ -207,6 +207,12 @@ using PSRAMDynamicJsonDocument = BasicJsonDocument<PSRAM_Allocator>;
 #include "NodeStruct.h"
 #include "pin_manager.h"
 #include "bus_manager.h"
+#if defined(WLED_HAMPTON_BAY_BENCH) || defined(WLED_HAMPTON_BAY_AFERO_BENCH)
+#error "Legacy Hampton Bay bench flags: build the dedicated hamptonbay_sqhdk03_15psl target instead."
+#endif
+#ifdef WLED_BOARD_HAMPTON_BAY
+#include "src/boards/hamptonbay/board.h"
+#endif
 #include "FX.h"
 #include "wled_metadata.h"
 
@@ -378,7 +384,11 @@ WLED_GLOBAL uint8_t txPower _INIT(WIFI_POWER_19_5dBm);  // ToDO: change to int8_
 #endif
 
 // LED CONFIG
+#ifdef WLED_BOARD_HAMPTON_BAY
+WLED_GLOBAL bool turnOnAtBoot _INIT(HamptonBayBoard::DefaultBootOn);
+#else
 WLED_GLOBAL bool turnOnAtBoot _INIT(true);                // turn on LEDs at power-up
+#endif
 WLED_GLOBAL byte bootPreset   _INIT(0);                   // save preset to load after power-up
 
 #ifdef WLED_USE_IC_CCT
@@ -609,7 +619,11 @@ WLED_GLOBAL byte colNlT[] _INIT_N(({ 0, 0, 0, 0 }));        // current nightligh
 // brightness
 // lastOnTime is private to button.cpp - see there.
 WLED_GLOBAL bool offMode             _INIT(!turnOnAtBoot);
+#ifdef WLED_BOARD_HAMPTON_BAY
+WLED_GLOBAL byte briS                _INIT(HamptonBayBoard::DefaultBrightness);
+#else
 WLED_GLOBAL byte briS                _INIT(128);           // default brightness
+#endif
 WLED_GLOBAL byte bri                 _INIT(briS);          // global brightness (set)
 WLED_GLOBAL uint16_t briOld16        _INIT(0);             // Q8.8 global brightness while in transition loop (previous iteration)
 WLED_GLOBAL uint16_t briT16          _INIT(0);             // Q8.8 global brightness during transition

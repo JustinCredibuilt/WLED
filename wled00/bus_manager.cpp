@@ -18,6 +18,7 @@
 #include "bus_wrapper.h"
 #include "wled.h"
 
+
 // functions to get/set bits in an array - based on functions created by Brandon for GOL
 //  toDo : make this a class that's completely defined in a header file
 // note: these functions are automatically inline by the compiler
@@ -144,6 +145,9 @@ BusDigital::BusDigital(const BusConfig &bc)
 , _properties(bc.properties)
 {
   DEBUGBUS_PRINTLN("Bus: Creating digital bus.");
+#ifdef WLED_BOARD_HAMPTON_BAY
+  if(!HamptonBayBoard::acceptsBus(bc)) return;
+#endif
   _busSpeedFactor = bc.busSpeedFactor;
   if (!isDigital(bc.type) || !bc.count) { DEBUGBUS_PRINTLN("Not digital or empty bus!"); return; }
   if (!PinManager::allocatePin(bc.pins[0], true, PinOwner::BusDigital)) { DEBUGBUS_PRINTLN("Pin 0 allocated!"); return; }
@@ -335,10 +339,14 @@ void BusDigital::applyBriLimit(uint8_t newBri) {
 
 void BusDigital::show() {
   if (!_valid) return;
+#ifdef WLED_BOARD_HAMPTON_BAY
+  if (!HamptonBayBoard::renderFrame(_hbPixels,_len,_skip,_bri16,*_busPtr,_totalBusBri)) return;
+#else
   if (BusManager::_useABL)
     _totalBusBri = ((uint32_t)_totalBusBri * _bri16) / (255U << 8); // total applied brightness for use in restoreColorLossy (see applyBriLimit())
   else
     _totalBusBri = _bri16 >> 8; // if not using ABL, total bus brightness is just the bus brightness
+#endif
   _busPtr->show();
 }
 
@@ -348,6 +356,9 @@ bool BusDigital::canShow() const {
 }
 
 void BusDigital::clearPixels() {
+#ifdef WLED_BOARD_HAMPTON_BAY
+  for(auto& p:_hbPixels) p=HamptonBayBoard::Pixel{};
+#endif
   if (_valid && _busPtr) _busPtr->clearEncodeBuffer();
 }
 
@@ -376,7 +387,11 @@ void BusDigital::setPixelColor(unsigned pix, uint32_t c) {
     c = gamma32(c); // apply gamma correction if (currently) used
     if (Bus::_cct >= 1900) c = colorBalanceFromKelvin(Bus::_cct, c); //color correction from CCT
     if (hasWhite()) {
+#ifdef WLED_BOARD_HAMPTON_BAY
+      HamptonBayBoard::composeColor(c,cct,Bus::_cct);
+#else
       c = autoWhiteCalc(c, cct, Bus::_cct);
+#endif
     }
     if (BusManager::_useABL) {
       // Accumulate brightness-scaled channel values for current estimation.
@@ -399,6 +414,11 @@ void BusDigital::setPixelColor(unsigned pix, uint32_t c) {
     translateLegacyColorOrder(c, cct, colorOrder, _colorOrder, numChannels, _protocolType);
   }
 
+#ifdef WLED_BOARD_HAMPTON_BAY
+  if(pix>=HamptonBayBoard::MaxPucks) return;
+  HamptonBayBoard::limitPixel(c,cct,pix);
+  _hbPixels[pix]={c,cct.wwcw};
+#endif
   _busPtr->setPixelColor(pix, c, cct.wwcw);
 }
 

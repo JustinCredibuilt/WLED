@@ -1,4 +1,7 @@
 #pragma once
+#ifdef WLED_BOARD_HAMPTON_BAY
+#include "src/boards/hamptonbay/board_types.h"
+#endif
 #ifndef BusManager_h
 #define BusManager_h
 
@@ -267,6 +270,9 @@ class BusDigital : public Bus {
     uint16_t _milliAmpsLimit;
     uint16_t _frequencykHz;
     uint32_t _colorSum = 0;           // sum of brightness-scaled channel bytes; updated in setPixelColor() when ABL active
+#ifdef WLED_BOARD_HAMPTON_BAY
+    HamptonBayBoard::Pixel _hbPixels[HamptonBayBoard::MaxPucks]{};
+#endif
     WLEDpixelBus::PixelBus* _busPtr = nullptr;
     WLEDpixelBus::BusProperties _properties; // configured properties retained for UI/config readback
 
