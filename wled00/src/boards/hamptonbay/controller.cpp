@@ -2,6 +2,9 @@
 #include "wled.h"
 #include "board.h"
 #include "protocol.h"
+#include "button_trace.h"
+#include <soc/gpio_reg.h>
+#include <soc/soc.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <driver/ledc.h>
@@ -370,17 +373,52 @@ void normalGuardTask(void*) {
 }
 void startupTask(void*) {
   HamptonBay::Parser p;
+  HamptonBayButtonTrace::Observer buttons;
   HamptonBay::StartupState startup;
+  // Input register only, no pin mode changes. Exclude ADC, UART, LED data,
+  // rail and embedded-flash signals; observe stable candidate-pad changes.
+  constexpr uint32_t buttonMask=(1UL<<1)|(1UL<<2)|(1UL<<6)|(1UL<<7)|
+    (1UL<<8)|(1UL<<9)|(1UL<<13)|(1UL<<14)|(1UL<<15)|(1UL<<18)|
+    (1UL<<19)|(1UL<<21)|(1UL<<22)|(1UL<<23);
+  uint32_t gpioStable=REG_READ(GPIO_IN_REG)&buttonMask;
+  uint32_t gpioPending=gpioStable, gpioSince=millis();
+  uint32_t lastPacketLog=millis()-100;
+  DEBUG_PRINTF_P("HB BTN GPIO initial=%08lX mask=%08lX at %lums\n",
+                 (unsigned long)gpioStable,(unsigned long)buttonMask,(unsigned long)millis());
   uint32_t lastByte=millis(), start=lastByte, nextStatus=lastByte+1000;
   uint32_t rxTotal=0, invalid=0, ignored=0;
   bool initialOffLogged=false;
   for (;;) {
-    if (p.partial() && uint32_t(millis()-lastByte)>250) p.reset();
+    if (uint32_t(millis()-lastByte)>250) {if(p.partial()) p.reset();buttons.reset();}
+    const uint32_t sample=REG_READ(GPIO_IN_REG)&buttonMask;
+    const uint32_t sampleAt=millis();
+    if(sample!=gpioPending) {gpioPending=sample;gpioSince=sampleAt;}
+    else if(sample!=gpioStable && uint32_t(sampleAt-gpioSince)>=30) {
+      DEBUG_PRINTF_P("HB BTN GPIO at %lums changed=%08lX levels=%08lX\n",
+        (unsigned long)sampleAt,(unsigned long)(gpioStable^sample),(unsigned long)sample);
+      gpioStable=sample;
+    }
     for (unsigned n=0;n<1024 && Serial1.available();++n) {
       const int b=Serial1.read();
       if (b<0) break;
       lastByte=millis();
       if (rxTotal++<12) DEBUG_PRINTF_P("HB UART1 byte %02X\n",unsigned(b));
+      const auto report=buttons.feed(uint8_t(b));
+      if(report.valid && uint32_t(lastByte-lastPacketLog)>=100) {
+        lastPacketLog=lastByte;
+        // Log only public light state fields for known power/map commands.
+        // Unknown payloads are deliberately not logged.
+        if(report.flag==1 && report.type==2 && report.length==1)
+          DEBUG_PRINTF_P("HB BTN UART at %lums flag=1 type=2 len=1 power=%u\n",
+              (unsigned long)lastByte,unsigned(report.first[0]));
+        else if(report.flag==1 && report.type==7 && report.length>=7)
+          DEBUG_PRINTF_P("HB BTN UART at %lums flag=1 type=7 len=%u pixel0=%02X,%02X,%02X,%02X,%02X,%02X,%02X\n",
+              (unsigned long)lastByte,unsigned(report.length),unsigned(report.first[0]),
+              unsigned(report.first[1]),unsigned(report.first[2]),unsigned(report.first[3]),
+              unsigned(report.first[4]),unsigned(report.first[5]),unsigned(report.first[6]));
+        else DEBUG_PRINTF_P("HB BTN UART at %lums flag=%u type=%u len=%u\n",
+              (unsigned long)lastByte,unsigned(report.flag),unsigned(report.type),unsigned(report.length));
+      }
       switch (p.feed(uint8_t(b))) {
         case HamptonBay::Message::Map:
           startup.onMap();
