@@ -52,21 +52,23 @@ constexpr AdcProfile adcProfile(int off) {
 constexpr int probeCeiling(AdcProfile p) {
   return p==AdcProfile::LowBias ? 200 : probeCeilingMv;
 }
-// Separate short, dark rail-charge phase from settled one-puck probe.
-// The low-bias extension tripped at 212mV before any pixel lit; 350mV
-// remains below the measured factory solid-red load (354mV).
-constexpr uint32_t railChargeMs=100;
+// Factory length detector waits 500ms before establishing dark baseline
+// (0x42017998..0x420179a6). During that bounded, all-black phase, use
+// a gross-fault ceiling from the existing independently observed stock
+// normal-load envelope, not the settled one-puck probe ceiling.
+// Never extend the charging allowance into indexed pixel tests.
+constexpr uint32_t railChargeMs=500;
 constexpr int railChargeCeiling(AdcProfile p) {
-  return p==AdcProfile::LowBias ? 350 : 450;
+  return p==AdcProfile::LowBias ? 625 : 450;
 }
 constexpr int startupCeiling(AdcProfile p,bool charging,uint32_t elapsed) {
   return charging && elapsed<railChargeMs ? railChargeCeiling(p):probeCeiling(p);
 }
-static_assert(startupCeiling(AdcProfile::LowBias,true,99)==350 &&
-              startupCeiling(AdcProfile::LowBias,true,100)==200 &&
+static_assert(startupCeiling(AdcProfile::LowBias,true,499)==625 &&
+              startupCeiling(AdcProfile::LowBias,true,500)==200 &&
               startupCeiling(AdcProfile::LowBias,false,0)==200);
-static_assert(startupCeiling(AdcProfile::HighBias,true,99)==450 &&
-              startupCeiling(AdcProfile::HighBias,true,100)==410);
+static_assert(startupCeiling(AdcProfile::HighBias,true,499)==450 &&
+              startupCeiling(AdcProfile::HighBias,true,500)==410);
 constexpr bool profileBaseline(AdcProfile p,int count,int idle) {
   if(p==AdcProfile::HighBias) return baseline(count,idle);
   // Supervised candidate: normal load validated only for 20 low-bias pucks.

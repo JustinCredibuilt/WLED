@@ -591,7 +591,7 @@ public:
   void loop() override {}
   void addToJsonInfo(JsonObject& root) override {
     JsonObject hb=root.createNestedObject("hb");
-    hb["diag"]="hb-extension-inrush-bench";
+    hb["diag"]="hb-stock-settle-bench";
     hb["chargePeakMv"]=chargePeakMv.load();
     hb["adcProfile"]=int(sensorProfile.load());
     const char* probeWhy=probeFailure.load();
