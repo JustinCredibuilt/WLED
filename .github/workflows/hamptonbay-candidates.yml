@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      BUILD_ENV: hamptonbay_sqhdk03_15psl
+      BUILD_ENV: hamptonbay_sqhdk03_15psl_audio_bench
       FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
     steps:
       - name: Check out Hampton Bay source
@@ -124,6 +124,8 @@ jobs:
           import hashlib, json, os, pathlib, shutil, subprocess
           source=pathlib.Path(".pio/build")/os.environ["BUILD_ENV"]/"firmware.bin"
           data=source.read_bytes()
+          linker_map=source.with_name('firmware.map').read_text(errors='replace')
+          assert 'audioreactive_v1' in linker_map, 'Native audio module missing from link map'
           assert 0 < len(data) <= 0x180000, "App exceeds 4MB OTA slot"
           # The per-board OTA release name must survive upstream merges.
           assert b"HAMPTON_BAY_C6_HANDSHAKE_BENCH\x00" in data[:1024], "Wrong release metadata"
@@ -131,6 +133,7 @@ jobs:
           shutil.copyfile(source, target)
           (target.parent/"manifest.json").write_text(json.dumps({
             "model":"SQHDK03-15PSL / WWL02_V1.1",
+            "build_env":os.environ["BUILD_ENV"],
             "board_commit":os.environ["BOARD_SHA"],
             "upstream_tag":os.environ["UPSTREAM_TAG"],
             "upstream_commit":os.environ["UPSTREAM_SHA"],

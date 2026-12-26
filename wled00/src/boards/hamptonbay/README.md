@@ -1,22 +1,23 @@
 # Hampton Bay SQHDK03-15PSL (WWL02_V1.1)
 
 This is the original 36 V Hubspace permanent outdoor light controller, with an
-ESP32-C6FH4 (4 MiB flash) and a separate Afero coprocessor. No permanent
-hardware changes are required for the currently verified 10/20-puck bench
-setup. The extended-length build supports arbitrary counts from 1 through 60 in software. It is
-still a development target; the extended lengths and long-run operation
-have not been physically validated.
+ESP32-C6FH4 (4 MiB flash) and a separate Afero coprocessor. WLED has been
+demonstrated on original hardware without permanent modifications, including
+20 pucks on a bench string and 50 installed outdoor pucks through a stock
+extension. Supported detected lengths are 1 through 60; other physical lengths,
+long-term reliability, current and thermal qualification remain to validate.
 
 ## Build
 
-From the WLED checkout, build the tracked target (no local override required):
+Build the native-audio target used on both tested controllers:
 
-    pio run -e hamptonbay_sqhdk03_15psl
+    pio run -e hamptonbay_sqhdk03_15psl_audio_bench
 
-The target uses the standard ESP32-C6 4 MiB OTA partition layout. It retains the
-legacy experimental release metadata for OTA compatibility with the already
-installed bench images; the target itself is now explicitly named for the
-board. Do not upload a generic ESP32-C6 firmware to this hardware.
+It extends the dedicated board target and enables WLED's existing analog audio
+usermod on GPIO3. The GitHub Actions workflow builds this exact environment.
+The target uses the standard ESP32-C6 4 MiB OTA partition layout and retains the
+legacy experimental release name for compatibility with installed images.
+Never install a generic ESP32-C6 WLED binary on this hardware.
 
 ## Hardware
 
@@ -26,63 +27,55 @@ board. Do not upload a generic ESP32-C6 firmware to this hardware.
 | Native 36 V LED rail | GPIO0, high-side load switch |
 | Current sensor | ADC1 channel 5 / GPIO5, 12-bit 12 dB |
 | Afero host UART | GPIO4 RX, GPIO20 TX, 115200 8N1 |
-| Onboard microphone | ADC1 channel 3 / GPIO3; experimental, not enabled |
+| Onboard microphone | ADC1 channel 3 / GPIO3, native WLED analog audio |
 | Supply | Original 36 V, 1 A adapter |
 | String count | 10 pucks per segment, up to 60 per manual |
 
 The custom bus channel layout is CW, WW, unused, R, B, G with 333/1000 and
-667/667 ns timings, inverted data and 65 us reset. The original firmware's
-length probe uses SPI and is separate from ordinary RMT rendering.
+667/667 ns timings, inverted data and a 65 us reset. The factory-style
+length probe uses SPI, separate from normal RMT rendering.
 
 ## Code organization
 
-- board_types.h: fixed pin assignments, geometry and boot policy.
-- board.h: minimal public interface used by the WLED core.
-- controller.cpp: Afero handshake and length detection, native rail control,
-  independent current-sense guard, startup probe timer and ADC liveness watchdog.
-- protocol.h and length_model.h: protocol parser and length inference.
-- render.cpp: custom bus configuration and complete frame rendering.
-- cct_reference.h, color_mix.h, factory_budget.h, frame_load.h: calibrated
-  CCT, balanced RGBW, factory-derived length budget and frame load estimation.
-- output_policy.h: measured 10/20-puck threshold policy and filtering.
+- board_types.h and board.h: pins, geometry and minimal WLED interface.
+- controller.cpp: physical length detection, startup-only ADC lifecycle,
+  native rail control, Afero handshake and diagnostics.
+- protocol.h, peer_policy.h, length_model.h: UART protocol, bounded local
+  readiness fallback, and relative ADC detection.
+- render.cpp: custom bus configuration and full-frame rendering.
+- cct_reference.h, color_mix.h, factory_budget.h, frame_load.h: CCT, balanced
+  RGBW, factory-derived per-pixel budget and feed-forward frame-load modeling.
+- output_policy.h: supporting output-policy and model helpers.
+- button_trace.h: passive hardware-button diagnostics; button actions are
+  not implemented yet.
 
-Core integration is guarded by WLED_BOARD_HAMPTON_BAY; other builds do not
-activate the board or allocate its frame cache. The generic empty-strip
-framebuffer correction is independent of this controller.
+Integration is guarded by WLED_BOARD_HAMPTON_BAY; ordinary builds do not
+activate the board or allocate its frame cache.
 
 ## Current validation scope
 
-- Tested supervised 10- and 20-puck operation on the prior frame-load build.
-- Detects count before configuring the bus; fails closed on zero/invalid count.
-- Arbitrary physical counts from 1–60 are admitted; zero, invalid count,
-  and incompatible powered-dark baseline leave the rail off.
-- The fixed 180-second session timer is removed. A 250ms ADC liveness guard
-  checked every 100ms latches the rail off if monitoring stops. The separate
-  ten-second startup probe timer remains.
-- The 10/20-puck 450/756 mV sustained, 450/789 mV instantaneous limits and
-  frame budgets are unchanged. Intermediate lengths are interpolated;
-  below ten, load deltas scale by count. Estimates above 20 extrapolate only
-  idle baseline (~38 mV per ten pucks with widened tolerance); absolute
-  cutoffs do not exceed the tested 20-puck thresholds. The whole-frame
-  model subtracts worst-case predicted idle from the measured 729 mV
-  stock 20-puck neutral-white total. Probe cutoff is now 410 mV, permitting
-  predicted 60-puck idle and a single red probe response.
-- Current-sense mV are relative measurements, not amps. These larger-length
-  estimates are provisional, not a measured stock envelope or thermal rating.
-- Audio work is intentionally isolated in a separate experimental branch,
-  since the analog microphone shares ADC1 with current sensing and the first
-  audio test impaired responsiveness.
-- Cold power cycling is required after OTA to restart the Afero coprocessor.
-- Only upload OTA firmware built with the Hampton Bay target. Stock WLED
-  replaces the application and lacks the board's startup, rail, protocol and
-  load handling. Standard WLED OTA release-name validation distinguishes our
-  retained HAMPTON_BAY_C6_HANDSHAKE_BENCH metadata; do not bypass it.
-- Ordinary OFF/ON no longer has a cumulative runtime limit; actual sensor faults still latch output off.
-- Before release: validate all supported physical lengths and worst-case
-  effects with a calibrated DC current/voltage meter, sustained-load thermal
-  tests, fault handling and boot/OTA/recovery. Do not remove protection simply
-  because an animation works.
-
+- Original power rail, addressable RGB and warm/cool white control confirmed.
+- Power on, send black, wait 500 ms, measure the dark baseline, and detect
+  relative ADC changes from indexed test pulses. An invalid, ambiguous or zero
+  result leaves normal output disabled. The ten-second probe timer remains.
+- The ADC is released after detection, permitting the native analog audio
+  module; normal lighting uses a factory-derived calculated per-puck and
+  feed-forward whole-frame budget, not a continuous measured-mV cutoff.
+  These are model-based estimates, not a calibrated electrical current limit.
+- Local output is permitted after valid length and ADC handoff plus either the
+  Afero length acknowledgment or a 15-second startup timeout. This covers both
+  silent and partially responsive peers. Later Afero packets do not revoke
+  WLED ownership. The native rail remains off when WLED is off.
+- The latest 50-puck outdoor test included a cold power-cycle after OTA:
+  Afero sent three maps with 60 records and no length ACK, WLED detected the
+  actual 50 and entered incomplete-handshake fallback. The user confirmed the
+  lights worked. The second board also accepted the same OTA and detected 20.
+- Sound processing runs on both; sound-reactive behavior confirmed on bench,
+  outdoor mic sensitivity and gain still need characterization.
+- Longer-duration operation, 60-puck and arbitrary physical lengths, maximum
+  mixed-white/RGB loads, thermal behavior, and repeated cold-start and recovery
+  remain to be qualified. Use the stock 36 V supply. Do not bypass the power
+  switch or override generic firmware OTA validation.
 ## Recovery
 
 Make two independently read, byte-identical flash backups before replacing
