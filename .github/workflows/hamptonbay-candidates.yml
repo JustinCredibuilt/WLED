@@ -23,7 +23,7 @@ concurrency:
 
 jobs:
   build:
-    name: Build SQHDK03-15PSL OTA candidate
+    name: Build SQHDK03-15PSL full and OTA candidates
     if: github.repository == 'JustinCredibuilt/WLED'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
@@ -106,7 +106,7 @@ jobs:
           npm ci
           npm run build
           pio run -e "$BUILD_ENV"
-      - name: Verify and package OTA image
+      - name: Verify and package full and OTA images
         if: steps.source.outputs.build == 'true'
         env:
           BOARD_SHA: ${{ steps.source.outputs.board_sha }}
@@ -115,36 +115,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          img=".pio/build/$BUILD_ENV/firmware.bin"
-          mkdir -p candidate
-          python -m esptool --chip esp32c6 image-info "$img" | tee candidate/image-info.txt
-          grep -E 'Checksum:.*\(valid\)' candidate/image-info.txt
-          grep -E 'Validation hash:.*\(valid\)' candidate/image-info.txt
-          python - <<'PY'
-          import hashlib, json, os, pathlib, shutil, subprocess
-          source=pathlib.Path(".pio/build")/os.environ["BUILD_ENV"]/"firmware.bin"
-          data=source.read_bytes()
-          linker_map=source.with_name('firmware.map').read_text(errors='replace')
-          assert 'audioreactive_v1' in linker_map, 'Native audio module missing from link map'
-          assert 0 < len(data) <= 0x180000, "App exceeds 4MB OTA slot"
-          # The per-board OTA release name must survive upstream merges.
-          assert b"HAMPTON_BAY_C6_HANDSHAKE_BENCH\x00" in data[:1024], "Wrong release metadata"
-          target=pathlib.Path("candidate/HamptonBay-WLED-OTA.bin")
-          shutil.copyfile(source, target)
-          (target.parent/"manifest.json").write_text(json.dumps({
-            "model":"SQHDK03-15PSL / WWL02_V1.1",
-            "build_env":os.environ["BUILD_ENV"],
-            "board_commit":os.environ["BOARD_SHA"],
-            "upstream_tag":os.environ["UPSTREAM_TAG"],
-            "upstream_commit":os.environ["UPSTREAM_SHA"],
-            "build_commit":subprocess.check_output(["git","rev-parse","HEAD"],text=True).strip(),
-            "sha256":hashlib.sha256(data).hexdigest(),
-            "bytes":len(data),
-            "status":"CI build candidate; hardware validation required before use"
-          }, indent=2)+"\n")
-          PY
-          (cd candidate && sha256sum HamptonBay-WLED-OTA.bin > SHA256SUMS.txt)
-          echo 'Hampton Bay OTA candidate built; hardware validation still required. Never use a generic firmware or flash automatically.' >> "$GITHUB_STEP_SUMMARY"
+          python tools/hamptonbay/package.py \
+            --build ".pio/build/$BUILD_ENV" \
+            --selector "${PLATFORMIO_CORE_DIR:-$HOME/.platformio}/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin" \
+            --out candidate
+          (cd candidate && sha256sum --check SHA256SUMS.txt)
+          echo 'Full and OTA candidates built from the same app; physical validation still required.' >> "$GITHUB_STEP_SUMMARY"
       - name: Upload candidate for review
         if: steps.source.outputs.build == 'true'
         uses: actions/upload-artifact@v4

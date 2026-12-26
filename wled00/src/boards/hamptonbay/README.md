@@ -98,7 +98,10 @@ checkout and builds the dedicated environment. An incompatible merge,
 failed compile, or failed firmware validation produces no artifact. The
 workflow never pushes merges upstream or installs firmware.
 
-Candidate artifacts contain the OTA app and SHA-256 manifest. They are not
+Candidate artifacts contain the full 4 MiB stock-controller installation image,
+the matching OTA app, backup/install/restore script, instructions and SHA-256 manifest.
+Use FULL only for initial serial conversion at 0x0; use OTA for wireless updates.
+Both images are generated from the same build and checked before upload. They are not
 automatically published as tested releases. Download a candidate from
 Actions, test it on a bench controller, and use WLED's normal OTA interface
 to install the verified Hampton Bay app. Generic WLED release binaries do
