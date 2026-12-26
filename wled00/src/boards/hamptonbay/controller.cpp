@@ -2,6 +2,7 @@
 #include "wled.h"
 #include "board.h"
 #include "protocol.h"
+#include "peer_policy.h"
 #include "button_trace.h"
 #include <soc/gpio_reg.h>
 #include <soc/soc.h>
@@ -25,6 +26,7 @@ constexpr uint8_t RAIL_TEST_PIN = HamptonBayBoard::RailEnablePin;
 std::atomic<int> detectedPucks{-2}; // -2 pending; -1 invalid; 0..60 measured
 std::atomic<bool> startupMapSeen{false};
 std::atomic<bool> startupLengthAcked{false};
+std::atomic<bool> standaloneReady{false};
 std::atomic<int> detectedIdleMv{-1}, probeOffMv{-1};
 std::atomic<int> observedAdcMv{-1}, observedAverageMv{-1}, observedCeilingMv{-1}, observedEmergencyMv{-1};
 std::atomic<uint32_t> mapsSeen{0}, acksSeen{0}, lengthSent{0}, uartBytesSeen{0};
@@ -303,6 +305,10 @@ bool readNormalMv(int& mv) {
     raw>=0 && raw<4090 &&
     adc_cali_raw_to_voltage(currentCali,raw,&mv)==ESP_OK && mv>=0;
 }
+bool peerReady() {
+  return HamptonBayPeer::ready(startupLengthAcked.load(),standaloneReady.load());
+}
+
 void normalGuardTask(void*) {
   esp_timer_handle_t timer=nullptr;
   bool timerStarted=false;
@@ -312,8 +318,8 @@ void normalGuardTask(void*) {
       if (normalRailActive.load()) {suspendNormalRail("user OFF");lastOff=millis();}
       vTaskDelay(pdMS_TO_TICKS(10)); continue;
     }
-    if (!startupLengthAcked.load()) {
-      if(normalRailActive.load()) {latchNormalFault("Afero acknowledgement lost");break;}
+    if (!peerReady()) {
+      if(normalRailActive.load()) {latchNormalFault("peer readiness lost");break;}
       vTaskDelay(pdMS_TO_TICKS(10)); continue;
     }
     const int count=detectedPucks.load(), idle=detectedIdleMv.load();
@@ -350,7 +356,7 @@ void normalGuardTask(void*) {
     int peak=idle;
     while(normalRailActive.load()&&!normalFinished.load()) {
       if(!normalRequested.load()) {suspendNormalRail("user OFF");lastOff=millis();break;}
-      if(!startupLengthAcked.load()) {latchNormalFault("Afero acknowledgement lost");break;}
+      if(!peerReady()) {latchNormalFault("peer readiness lost");break;}
       const bool sampleValid=readNormalMv(mv);
       observedAdcMv.store(sampleValid?mv:-1);
       if(!sampleValid||mv>emergency) {
@@ -415,6 +421,7 @@ void startupTask(void*) {
       const int b=Serial1.read();
       if (b<0) break;
       lastByte=millis();
+      if(rxTotal==0) standaloneReady.store(false); // any peer traffic revokes standalone eligibility
       if (rxTotal++<12) DEBUG_PRINTF_P("HB UART1 byte %02X\n",unsigned(b));
       const auto report=buttons.feed(uint8_t(b));
       if(report.valid && uint32_t(lastByte-lastPacketLog)>=100) {
@@ -468,6 +475,10 @@ void startupTask(void*) {
     uartBytesSeen.store(rxTotal);
     const int measured=detectedPucks.load();
     const uint32_t now=millis();
+    if(HamptonBayPeer::standalone(measured,rxTotal,uint32_t(now-start)) &&
+       !standaloneReady.exchange(true)) {
+      DEBUG_PRINTLN("HB UART1: absent peer after quiet startup; guarded local control permitted");
+    }
     if (startup.shouldSendLength(measured,now)) {
       sendFrame(HamptonBay::frame(1,3,uint8_t(measured)));
       startup.onLengthSent(now);
@@ -547,7 +558,7 @@ public:
   void loop() override {}
   void addToJsonInfo(JsonObject& root) override {
     JsonObject hb=root.createNestedObject("hb");
-    hb["diag"]="hb-status-v1";
+    hb["diag"]="hb-status-v2-standalone";
     hb["count"]=detectedPucks.load();
     hb["probeOffMv"]=probeOffMv.load();
     hb["idleMv"]=detectedIdleMv.load();
@@ -558,6 +569,7 @@ public:
     hb["lengthAcks"]=acksSeen.load();
     hb["mapSeen"]=startupMapSeen.load();
     hb["lengthAcked"]=startupLengthAcked.load();
+    hb["standalone"]=standaloneReady.load();
     hb["request"]=normalRequested.load();
     hb["railActive"]=normalRailActive.load();
     hb["railReady"]=normalRailReady.load();
