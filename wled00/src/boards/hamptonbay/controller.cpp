@@ -108,6 +108,8 @@ bool beginProbeRail() {
 constexpr uint8_t PROBE_DATA_PIN=HamptonBayBoard::DataPin;
 constexpr uint8_t PROBE_RED=127; // one red channel only; 0x80 produced no response
 std::atomic<HamptonBayOutput::AdcProfile> sensorProfile{HamptonBayOutput::AdcProfile::Unknown};
+uint32_t probeRailRaisedMs=0;
+std::atomic<int> chargePeakMv{-1};
 constexpr unsigned PROBE_TIMEOUT_MS=10000;
 std::atomic<bool> probeExpired{false};
 std::atomic<const char*> probeFailure{nullptr};
@@ -177,10 +179,12 @@ HamptonBayLength::Samples probeSamples() {
     for (unsigned j=0;j<16;++j) {
       if (probeExpired.load()) return {};
       int raw=0,mv=0;
+      const bool charging=probePhase.load()==2 && uint32_t(millis()-probeRailRaisedMs)<HamptonBayOutput::railChargeMs;
+      const int limit=HamptonBayOutput::startupCeiling(sensorProfile.load(),charging,uint32_t(millis()-probeRailRaisedMs));
       if (adc_oneshot_read(currentAdc,CURRENT_ADC_CHANNEL,&raw)!=ESP_OK ||
           raw<0 || raw>=4090 ||
           adc_cali_raw_to_voltage(currentCali,raw,&mv)!=ESP_OK ||
-          mv<0 || mv>HamptonBayOutput::probeCeiling(sensorProfile.load())) {
+          mv<0 || mv>limit) {
         railOff();
         probeExpired.store(true);
         noteProbeFailure("adc"); probeTripRaw.store(raw); probeTripMv.store(mv);
@@ -188,6 +192,7 @@ HamptonBayLength::Samples probeSamples() {
         return {};
       }
       if(mv>probePeakMv.load()) probePeakMv.store(mv);
+      if(charging && mv>chargePeakMv.load()) chargePeakMv.store(mv);
       sum+=mv;
       delayMicroseconds(100);
     }
@@ -244,6 +249,7 @@ int runProbe() {
     DEBUG_PRINTF_P("HB LENGTH: unpowered baseline=%d mV\n",offMv);
     const auto profile=HamptonBayOutput::adcProfile(offMv);
     sensorProfile.store(profile);
+    probeRailRaisedMs=millis();
     if (profile!=HamptonBayOutput::AdcProfile::Unknown && !probeExpired.load() &&
         ledc_stop(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,1)==ESP_OK) {
       probePhase.store(2);
@@ -585,7 +591,8 @@ public:
   void loop() override {}
   void addToJsonInfo(JsonObject& root) override {
     JsonObject hb=root.createNestedObject("hb");
-    hb["diag"]="hb-adc-profile-bench";
+    hb["diag"]="hb-extension-inrush-bench";
+    hb["chargePeakMv"]=chargePeakMv.load();
     hb["adcProfile"]=int(sensorProfile.load());
     const char* probeWhy=probeFailure.load();
     hb["probeFailure"]=probeWhy?probeWhy:"none";
