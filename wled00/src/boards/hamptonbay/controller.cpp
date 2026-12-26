@@ -110,6 +110,12 @@ constexpr uint8_t PROBE_RED=127; // one red channel only; 0x80 produced no respo
 constexpr int PROBE_ADC_ENVELOPE_MV=HamptonBayOutput::probeCeilingMv;
 constexpr unsigned PROBE_TIMEOUT_MS=10000;
 std::atomic<bool> probeExpired{false};
+std::atomic<const char*> probeFailure{nullptr};
+std::atomic<int> probePhase{0}, probeIndex{-1}, probePeakMv{-1}, probeTripMv{-1}, probeTripRaw{-1}, probePoweredIdleMv{-1};
+void noteProbeFailure(const char* why) {
+  const char* expected=nullptr;
+  probeFailure.compare_exchange_strong(expected,why);
+}
 spi_device_handle_t probeSpi=nullptr;
 alignas(4) uint8_t probeFrame[60*48+49];
 
@@ -120,6 +126,7 @@ void railOff() {
   }
 }
 void probeTimeout(void*) {
+  noteProbeFailure("timer");
   probeExpired.store(true);
   railOff();
 }
@@ -176,9 +183,11 @@ HamptonBayLength::Samples probeSamples() {
           mv<0 || mv>PROBE_ADC_ENVELOPE_MV) {
         railOff();
         probeExpired.store(true);
+        noteProbeFailure("adc"); probeTripRaw.store(raw); probeTripMv.store(mv);
         DEBUG_PRINTF_P("HB LENGTH: ADC guard tripped raw=%d mV=%d\n",raw,mv);
         return {};
       }
+      if(mv>probePeakMv.load()) probePeakMv.store(mv);
       sum+=mv;
       delayMicroseconds(100);
     }
@@ -220,6 +229,7 @@ int runProbe() {
       esp_timer_start_once(timer,PROBE_TIMEOUT_MS*1000ULL)==ESP_OK) {
     timerStarted=true;
     // First send all black while rail is off; establish unloaded baseline.
+    probePhase.store(1);
     const bool blank=sendProbe(-1);
         auto unpowered=blank ? probeSamples() : HamptonBayLength::Samples{};
     const uint32_t baselineStart=millis();
@@ -234,11 +244,14 @@ int runProbe() {
     DEBUG_PRINTF_P("HB LENGTH: unpowered baseline=%d mV\n",offMv);
     if (HamptonBayOutput::railOffBaseline(offMv) && !probeExpired.load() &&
         ledc_stop(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,1)==ESP_OK) {
+      probePhase.store(2);
       if (settleWithGuard(40) && sendProbe(-1) && settleWithGuard(500)) {
         const auto powered=probeSamples();
         const int onMv=HamptonBayLength::stableMean(powered);
+        probePoweredIdleMv.store(onMv);
         DEBUG_PRINTF_P("HB LENGTH: rail off=%d idle=%d mV\n",offMv,onMv);
         if (onMv>=0) result=HamptonBayLength::detect([](unsigned index) {
+          probePhase.store(3); probeIndex.store(int(index));
           if (probeExpired.load() || !sendProbe(-1)) return HamptonBayLength::Probe::Invalid;
           if (!settleWithGuard(50)) return HamptonBayLength::Probe::Invalid;
           auto idle=probeSamples();
@@ -558,7 +571,15 @@ public:
   void loop() override {}
   void addToJsonInfo(JsonObject& root) override {
     JsonObject hb=root.createNestedObject("hb");
-    hb["diag"]="hb-status-v2-standalone";
+    hb["diag"]="hb-probe-telemetry";
+    const char* probeWhy=probeFailure.load();
+    hb["probeFailure"]=probeWhy?probeWhy:"none";
+    hb["probePhase"]=probePhase.load();
+    hb["probeIndex"]=probeIndex.load();
+    hb["probePeakMv"]=probePeakMv.load();
+    hb["probeTripMv"]=probeTripMv.load();
+    hb["probeTripRaw"]=probeTripRaw.load();
+    hb["probePoweredIdleMv"]=probePoweredIdleMv.load();
     hb["count"]=detectedPucks.load();
     hb["probeOffMv"]=probeOffMv.load();
     hb["idleMv"]=detectedIdleMv.load();
