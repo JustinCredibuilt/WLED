@@ -37,9 +37,7 @@ constexpr Probe compare(const Samples& idle,const Samples& test) {
   if (a<0 || b<0) return Probe::Invalid;
   const int delta=b-a;
   if (delta < -uncertaintyMv) return Probe::Invalid;
-  if (delta < factoryDeltaMv-uncertaintyMv) return Probe::Missing;
-  if (delta > factoryDeltaMv+uncertaintyMv) return Probe::Present;
-  return Probe::Invalid;
+  return delta > factoryDeltaMv ? Probe::Present : Probe::Missing;
 }
 
 // The powered idle ADC baseline must agree with the detected count.

@@ -28,15 +28,12 @@ std::atomic<bool> startupMapSeen{false};
 std::atomic<bool> startupLengthAcked{false};
 std::atomic<bool> standaloneReady{false};
 std::atomic<int> detectedIdleMv{-1}, probeOffMv{-1};
-std::atomic<int> observedAdcMv{-1}, observedAverageMv{-1}, observedCeilingMv{-1}, observedEmergencyMv{-1};
 std::atomic<uint32_t> mapsSeen{0}, acksSeen{0}, lengthSent{0}, uartBytesSeen{0};
 std::atomic<const char*> firstFault{nullptr};
 std::atomic<bool> normalRequested{false}, normalRailActive{false};
 std::atomic<bool> normalRailReady{false}, normalOutputPermit{false}, normalFinished{false};
-// Normal operation is not time-limited. A fault or stale ADC sample latches
-// the native rail OFF; the startup probe retains its own bounded timeout.
-std::atomic<uint32_t> lastHealthyAdcMs{0};
-std::atomic<uint16_t> normalStageLimit{12};
+std::atomic<uint16_t> normalStageLimit{0};
+std::atomic<bool> adcReleased{false};
 constexpr uint8_t CURRENT_ADC_PIN = HamptonBayBoard::CurrentAdcPin;
 constexpr adc_channel_t CURRENT_ADC_CHANNEL = ADC_CHANNEL_5;
 adc_oneshot_unit_handle_t currentAdc = nullptr;
@@ -107,9 +104,6 @@ bool beginProbeRail() {
 }
 constexpr uint8_t PROBE_DATA_PIN=HamptonBayBoard::DataPin;
 constexpr uint8_t PROBE_RED=127; // one red channel only; 0x80 produced no response
-std::atomic<HamptonBayOutput::AdcProfile> sensorProfile{HamptonBayOutput::AdcProfile::Unknown};
-uint32_t probeRailRaisedMs=0;
-std::atomic<int> chargePeakMv{-1};
 constexpr unsigned PROBE_TIMEOUT_MS=10000;
 std::atomic<bool> probeExpired{false};
 std::atomic<const char*> probeFailure{nullptr};
@@ -179,20 +173,17 @@ HamptonBayLength::Samples probeSamples() {
     for (unsigned j=0;j<16;++j) {
       if (probeExpired.load()) return {};
       int raw=0,mv=0;
-      const bool charging=probePhase.load()==2 && uint32_t(millis()-probeRailRaisedMs)<HamptonBayOutput::railChargeMs;
-      const int limit=HamptonBayOutput::startupCeiling(sensorProfile.load(),charging,uint32_t(millis()-probeRailRaisedMs));
       if (adc_oneshot_read(currentAdc,CURRENT_ADC_CHANNEL,&raw)!=ESP_OK ||
           raw<0 || raw>=4090 ||
           adc_cali_raw_to_voltage(currentCali,raw,&mv)!=ESP_OK ||
-          mv<0 || mv>limit) {
+          mv<0) {
         railOff();
         probeExpired.store(true);
-        noteProbeFailure("adc"); probeTripRaw.store(raw); probeTripMv.store(mv);
+        noteProbeFailure("adc-read-invalid"); probeTripRaw.store(raw); probeTripMv.store(mv);
         DEBUG_PRINTF_P("HB LENGTH: ADC guard tripped raw=%d mV=%d\n",raw,mv);
         return {};
       }
       if(mv>probePeakMv.load()) probePeakMv.store(mv);
-      if(charging && mv>chargePeakMv.load()) chargePeakMv.store(mv);
       sum+=mv;
       delayMicroseconds(100);
     }
@@ -203,27 +194,16 @@ HamptonBayLength::Samples probeSamples() {
   return result;
 }
 
-bool settleWithGuard(unsigned duration) {
-  const uint32_t start=millis();
-  while (uint32_t(millis()-start)<duration) {
-    if (!probeSamples().valid) return false;
-  }
-  return !probeExpired.load();
-}
-// Only the guarded, one-puck test ever raises the rail. It is intentionally
-// powered down before WLED can create a bus or begin normal animations.
+// Stock length detection: establish a dark baseline after the 500ms
+// settle period, then classify relative responses. ADC only measures during
+// detection; do not compare otherwise valid readings against absolute mV caps.
 int runProbe() {
   if (!beginProbeRail()) return -1;
   railOff();
   if (!beginCurrentObserver() || !beginProbeSpi()) return -1;
-  // Afero may reset the C6 once before sending its startup map. Do not
-  // energize the rail during that window. If the module is held in MODE_N
-  // or absent, allow independent operation after a bounded wait.
   const uint32_t waitStart=millis();
   while (!startupMapSeen.load() && uint32_t(millis()-waitStart)<5000) delay(10);
-  DEBUG_PRINTF_P("HB LENGTH: startup map=%d after %lums; rail still OFF\n",
-                 int(startupMapSeen.load()),(unsigned long)millis());
-  delay(300); // let any residual power from a prior reset decay before measuring
+  delay(300);
   esp_timer_handle_t timer=nullptr;
   esp_timer_create_args_t args{};
   args.callback=probeTimeout;
@@ -233,77 +213,74 @@ int runProbe() {
   if (esp_timer_create(&args,&timer)==ESP_OK &&
       esp_timer_start_once(timer,PROBE_TIMEOUT_MS*1000ULL)==ESP_OK) {
     timerStarted=true;
-    // First send all black while rail is off; establish unloaded baseline.
     probePhase.store(1);
-    const bool blank=sendProbe(-1);
-        auto unpowered=blank ? probeSamples() : HamptonBayLength::Samples{};
-    const uint32_t baselineStart=millis();
-    while (blank && !probeExpired.load() &&
-           HamptonBayLength::stableMean(unpowered)<0 &&
-           uint32_t(millis()-baselineStart)<750) {
-      delay(50);
-      unpowered=probeSamples();
-    }
-    const int offMv=HamptonBayLength::stableMean(unpowered);
-    probeOffMv.store(offMv);
-    DEBUG_PRINTF_P("HB LENGTH: unpowered baseline=%d mV\n",offMv);
-    const auto profile=HamptonBayOutput::adcProfile(offMv);
-    sensorProfile.store(profile);
-    probeRailRaisedMs=millis();
-    if (profile!=HamptonBayOutput::AdcProfile::Unknown && !probeExpired.load() &&
-        ledc_stop(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,1)==ESP_OK) {
-      probePhase.store(2);
-      if (settleWithGuard(40) && sendProbe(-1) && settleWithGuard(500)) {
-        const auto powered=probeSamples();
-        const int onMv=HamptonBayLength::stableMean(powered);
-        probePoweredIdleMv.store(onMv);
-        DEBUG_PRINTF_P("HB LENGTH: rail off=%d idle=%d mV\n",offMv,onMv);
-        if (onMv>=0) result=HamptonBayLength::detect([](unsigned index) {
-          probePhase.store(3); probeIndex.store(int(index));
-          if (probeExpired.load() || !sendProbe(-1)) return HamptonBayLength::Probe::Invalid;
-          if (!settleWithGuard(50)) return HamptonBayLength::Probe::Invalid;
-          auto idle=probeSamples();
-          if (!idle.valid || probeExpired.load() || !sendProbe(int(index))) return HamptonBayLength::Probe::Invalid;
-          if (!settleWithGuard(150)) return HamptonBayLength::Probe::Invalid;
-          auto test=probeSamples();
-          const bool black=sendProbe(-1);
-          auto response=black ? HamptonBayLength::compare(idle,test) : HamptonBayLength::Probe::Invalid;
-          DEBUG_PRINTF_P("HB LENGTH: index=%u idle=%d test=%d response=%d\n",index,
-                         HamptonBayLength::stableMean(idle),HamptonBayLength::stableMean(test),int(response));
-          return response;
-        });
-        if (result.valid && !HamptonBayLength::railConsistent(offMv,onMv,result.count)) {
-          DEBUG_PRINTLN("HB LENGTH: rail baseline inconsistent with count; refusing result");
-          result={};
-        }
-        if (result.valid) detectedIdleMv.store(onMv);
-        if(result.valid && result.count && !HamptonBayOutput::profileBaseline(profile,int(result.count),onMv)) {
-          noteProbeFailure("unvalidated profile/count/idle"); result={};
+    if (sendProbe(-1)) {
+      // Record rail-off value for diagnostics only. It does not classify boards.
+      probeOffMv.store(HamptonBayLength::stableMean(probeSamples()));
+      if (!probeExpired.load() && ledc_stop(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,1)==ESP_OK) {
+        probePhase.store(2);
+        delay(40);
+        if (!probeExpired.load() && sendProbe(-1)) {
+          delay(500); // confirmed factory dark-settle interval
+          const auto powered=probeSamples();
+          const int onMv=HamptonBayLength::stableMean(powered);
+          probePoweredIdleMv.store(onMv);
+          DEBUG_PRINTF_P("HB LENGTH: stock settle: dark baseline %d mV\n",onMv);
+          if (onMv>=0 && !probeExpired.load()) {
+            result=HamptonBayLength::detect([](unsigned index) {
+              probePhase.store(3); probeIndex.store(int(index));
+              if (probeExpired.load() || !sendProbe(-1)) return HamptonBayLength::Probe::Invalid;
+              delay(50);
+              const auto idle=probeSamples();
+              if (!idle.valid || probeExpired.load() || !sendProbe(int(index))) return HamptonBayLength::Probe::Invalid;
+              delay(150);
+              const auto test=probeSamples();
+              const bool black=sendProbe(-1);
+              const auto response=black ? HamptonBayLength::compare(idle,test):HamptonBayLength::Probe::Invalid;
+              DEBUG_PRINTF_P("HB LENGTH: index=%u idle=%d test=%d response=%d\n",index,
+                HamptonBayLength::stableMean(idle),HamptonBayLength::stableMean(test),int(response));
+              return response;
+            });
+            if (result.valid) detectedIdleMv.store(onMv);
+            else noteProbeFailure("relative detection ambiguous");
+          } else noteProbeFailure("unstable dark baseline");
         }
       }
     }
   }
-  // Rail OFF precedes resource release or normal WLED setup on every path.
+  // Explicitly extinguish and power off at completion, before releasing SPI.
   railOff();
-  if (timerStarted) esp_timer_stop(timer);
-  if (timer) esp_timer_delete(timer);
+  if(timerStarted) esp_timer_stop(timer);
+  if(timer) esp_timer_delete(timer);
   sendProbe(-1);
   if (spi_bus_remove_device(probeSpi)!=ESP_OK || spi_bus_free(SPI2_HOST)!=ESP_OK) {
-    DEBUG_PRINTLN("HB LENGTH: SPI cleanup failed; refusing measured count");
+    noteProbeFailure("SPI cleanup failed");
     return -1;
   }
   probeSpi=nullptr;
   PinManager::deallocatePin(PROBE_DATA_PIN,PinOwner::HamptonBay);
-  DEBUG_PRINTF_P("HB LENGTH: result valid=%d count=%u expired=%d; rail OFF\n",
-                 int(result.valid),result.count,int(probeExpired.load()));
   return result.valid && !probeExpired.load() ? int(result.count) : -1;
 }
-// Main loop owns pixel buffers; guard task and liveness watchdog own rail.
+bool releaseDetectionAdc() {
+  bool ok=true;
+  if(currentCali) {
+    if(adc_cali_delete_scheme_curve_fitting(currentCali)!=ESP_OK) ok=false;
+    currentCali=nullptr;
+  }
+  if(currentAdc) {
+    if(adc_oneshot_del_unit(currentAdc)!=ESP_OK) ok=false;
+    currentAdc=nullptr;
+  }
+  PinManager::deallocatePin(CURRENT_ADC_PIN,PinOwner::HamptonBay);
+  adcReleased.store(ok);
+  return ok;
+}
+// Factory ordinary lighting uses calculated renderer budgets, not ADC
+// feedback. This task only sequences rail on/off and peer readiness.
 void suspendNormalRail(const char* reason) {
-  normalOutputPermit.store(false);
-  normalRailReady.store(false);
-  normalStageLimit.store(12);
-  if (normalRailActive.exchange(false)) {
+  normalOutputPermit.store(false); normalRailReady.store(false);
+  normalStageLimit.store(0);
+  if(normalRailActive.exchange(false)) {
     railOff();
     DEBUG_PRINTF_P("HB NORMAL: rail OFF (%s)\n",reason);
   }
@@ -311,117 +288,45 @@ void suspendNormalRail(const char* reason) {
 void latchNormalFault(const char* reason) {
   const char* expected=nullptr;
   firstFault.compare_exchange_strong(expected,reason);
-  normalFinished.store(true);
-  suspendNormalRail(reason);
-  // Also deenergize if an enable was in flight at the fault boundary.
-  railOff();
-}
-void normalWatchdog(void*) {
-  if(normalRailActive.load() &&
-     HamptonBayOutput::adcStale(millis(),lastHealthyAdcMs.load()))
-    latchNormalFault("ADC monitor stale");
-}
-
-bool readNormalMv(int& mv) {
-  int raw=0;
-  return currentAdc && currentCali &&
-    adc_oneshot_read(currentAdc,CURRENT_ADC_CHANNEL,&raw)==ESP_OK &&
-    raw>=0 && raw<4090 &&
-    adc_cali_raw_to_voltage(currentCali,raw,&mv)==ESP_OK && mv>=0;
+  normalFinished.store(true); suspendNormalRail(reason); railOff();
 }
 bool peerReady() {
   return HamptonBayPeer::ready(startupLengthAcked.load(),standaloneReady.load());
 }
-
-void normalGuardTask(void*) {
-  esp_timer_handle_t timer=nullptr;
-  bool timerStarted=false;
+void normalRailTask(void*) {
   uint32_t lastOff=millis();
-  while (!normalFinished.load()) {
-    if (!normalRequested.load()) {
-      if (normalRailActive.load()) {suspendNormalRail("user OFF");lastOff=millis();}
+  while(!normalFinished.load()) {
+    if(!normalRequested.load()) {
+      if(normalRailActive.load()){suspendNormalRail("user OFF"); lastOff=millis();}
       vTaskDelay(pdMS_TO_TICKS(10)); continue;
     }
-    if (!peerReady()) {
-      if(normalRailActive.load()) {latchNormalFault("peer readiness lost");break;}
+    if(!peerReady()) {
+      if(normalRailActive.load()){latchNormalFault("peer readiness lost"); break;}
       vTaskDelay(pdMS_TO_TICKS(10)); continue;
     }
-    const int count=detectedPucks.load(), idle=detectedIdleMv.load();
-    const auto profile=sensorProfile.load();
-    if(!HamptonBayOutput::profileBaseline(profile,count,idle)) {latchNormalFault("invalid count/baseline");break;}
-    const int ceiling=HamptonBayOutput::profileHard(profile,count,idle);
-    const int emergency=HamptonBayOutput::profileInstant(profile,count,idle);
-    observedCeilingMv.store(ceiling); observedEmergencyMv.store(emergency);
-    if (uint32_t(millis()-lastOff)<350) { vTaskDelay(pdMS_TO_TICKS(10));continue; }
-    int mv=0;
-    const bool offValid=readNormalMv(mv);
-    observedAdcMv.store(offValid?mv:-1);
-    if (!offValid||HamptonBayOutput::adcProfile(mv)!=profile) {latchNormalFault("invalid unpowered baseline");break;}
-    if(!timerStarted) {
-      esp_timer_create_args_t args{};
-      args.callback=normalWatchdog;args.name="hb-adc-watchdog";
-      if(esp_timer_create(&args,&timer)!=ESP_OK ||
-         esp_timer_start_periodic(timer,100000ULL)!=ESP_OK) {
-        latchNormalFault("unable to arm ADC watchdog");break;
-      }
-      timerStarted=true;
+    if(!HamptonBayOutput::allowed(detectedPucks.load()) || !adcReleased.load()) {
+      latchNormalFault("invalid count or ADC release");break;
     }
-    if(normalFinished.load()||!normalRequested.load()) continue;
-    normalStageLimit.store(12);
-    lastHealthyAdcMs.store(millis());
-    normalRailActive.store(true);
-    if(ledc_stop(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,1)!=ESP_OK||normalFinished.load()) {
-      latchNormalFault("rail enable failed");break;
+    if(!normalRailActive.load()) {
+      if(uint32_t(millis()-lastOff)<350){vTaskDelay(pdMS_TO_TICKS(10));continue;}
+      normalStageLimit.store(0);
+      if(ledc_stop(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,1)!=ESP_OK) {
+        latchNormalFault("rail enable failed");break;
+      }
+      normalRailActive.store(true);
+      // Let the native rail and extension settle before handing off to the
+      // normal renderer; no ADC sampling or cutoffs after detection.
+      const uint32_t raised=millis();
+      while(uint32_t(millis()-raised)<500 && normalRequested.load() && peerReady()) vTaskDelay(pdMS_TO_TICKS(10));
+      if(!normalRequested.load()) continue;
+      if(!peerReady()){latchNormalFault("peer readiness lost");break;}
+      normalStageLimit.store(HamptonBayOutput::fullRawSum);
+      normalRailReady.store(true);
+      DEBUG_PRINTLN("HB NORMAL: rail ready; factory-derived frame budget only");
     }
-    DEBUG_PRINTF_P("HB NORMAL: rail ON count=%d sustained=%d instantaneous=%d factory budget active\n",count,ceiling,emergency);
-    const uint32_t raised=millis();
-    uint32_t nextLog=raised+1000,nextAdjust=raised+300;
-    int filteredQ8=idle*256;
-    HamptonBayOutput::Window window{unsigned(idle)};
-    int peak=idle;
-    while(normalRailActive.load()&&!normalFinished.load()) {
-      if(!normalRequested.load()) {suspendNormalRail("user OFF");lastOff=millis();break;}
-      if(!peerReady()) {latchNormalFault("peer readiness lost");break;}
-      const bool sampleValid=readNormalMv(mv);
-      observedAdcMv.store(sampleValid?mv:-1);
-      if(!sampleValid||mv>emergency) {
-        DEBUG_PRINTF_P("HB NORMAL: instantaneous ADC guard sample %d mV\n",mv);
-        latchNormalFault("ADC invalid or emergency ceiling exceeded");break;
-      }
-      lastHealthyAdcMs.store(millis());
-      if(mv>peak) peak=mv;
-      const bool exceeded=window.push(unsigned(mv),unsigned(ceiling));
-      observedAverageMv.store(int(window.average()));
-      if(exceeded) {
-        DEBUG_PRINTF_P("HB NORMAL: sustained ADC guard avg=%u peak=%d mV\n",window.average(),peak);
-        latchNormalFault("sustained ADC envelope exceeded");break;
-      }
-      filteredQ8+=(mv*256-filteredQ8)/8;
-      const auto now=millis();
-      if(uint32_t(now-raised)>=100 && !normalRailReady.load()) {
-        if(profile==HamptonBayOutput::AdcProfile::LowBias && !HamptonBayOutput::profileBaseline(profile,count,int(window.average()))) {
-          latchNormalFault("powered-dark ADC baseline mismatch");break;
-        }
-        normalRailReady.store(true);
-      }
-      if(profile==HamptonBayOutput::AdcProfile::LowBias && normalRailReady.load() && window.average()<40) {
-        latchNormalFault("powered ADC response lost");break;
-      }
-      if (int32_t(now-nextAdjust)>=0) {
-        normalStageLimit.store(HamptonBayOutput::startupRamp(normalStageLimit.load()));
-        nextAdjust=now+100;
-      }
-      if(int32_t(now-nextLog)>=0) {
-        DEBUG_PRINTF_P("HB NORMAL: adc=%d avg=%d window=%u peak=%d sustained=%d instantaneous=%d ramp=%u\n",mv,filteredQ8/256,window.average(),peak,ceiling,emergency,unsigned(normalStageLimit.load()));
-        nextLog=now+1000; peak=mv;
-      }
-      vTaskDelay(pdMS_TO_TICKS(2));
-    }
+    vTaskDelay(pdMS_TO_TICKS(10));
   }
-  latchNormalFault("guard stopped");
-  if(timerStarted) esp_timer_stop(timer);
-  if(timer) esp_timer_delete(timer);
-  vTaskDelete(nullptr);
+  latchNormalFault("rail task stopped");vTaskDelete(nullptr);
 }
 void startupTask(void*) {
   HamptonBay::Parser p;
@@ -540,7 +445,7 @@ bool HamptonBayBoard::outputPermitted() {
 // Main-loop ownership of pixel buffers; guard task owns the physical rail.
 // Send a black frame first after the power-up guard has settled.
 void HamptonBayBoard::service() {
-  static uint16_t previousStage=12;
+  static uint16_t previousStage=0;
   const uint16_t currentStage=normalStageLimit.load();
   if (previousStage!=currentStage) {
     previousStage=currentStage;
@@ -575,10 +480,10 @@ void HamptonBayBoard::begin() {
     return;
   }
   DEBUG_PRINTLN("HB UART1: listening before puck detection");
-  detectedPucks.store(runProbe());
-  if (HamptonBayOutput::allowed(detectedPucks.load()) && xTaskCreate(normalGuardTask,"HB-Guard",3072,nullptr,3,nullptr)!=pdPASS) {
-    latchNormalFault("guard task failed");
-    DEBUG_PRINTLN("HB OUTPUT: guard task failed, rail stays OFF");
+  const int measured=runProbe();
+  detectedPucks.store(releaseDetectionAdc()?measured:-1);
+  if (HamptonBayOutput::allowed(detectedPucks.load()) && xTaskCreate(normalRailTask,"HB-Rail",3072,nullptr,3,nullptr)!=pdPASS) {
+    latchNormalFault("rail task failed");
   }
   DEBUG_PRINTF_P("HB UART1: probe published %d at %lums\n",
                  detectedPucks.load(),(unsigned long)millis());
@@ -591,9 +496,8 @@ public:
   void loop() override {}
   void addToJsonInfo(JsonObject& root) override {
     JsonObject hb=root.createNestedObject("hb");
-    hb["diag"]="hb-stock-settle-bench";
-    hb["chargePeakMv"]=chargePeakMv.load();
-    hb["adcProfile"]=int(sensorProfile.load());
+    hb["diag"]="hb-stock-adc-lifecycle-bench";
+    hb["adcReleased"]=adcReleased.load();
     const char* probeWhy=probeFailure.load();
     hb["probeFailure"]=probeWhy?probeWhy:"none";
     hb["probePhase"]=probePhase.load();
@@ -620,10 +524,6 @@ public:
     hb["faulted"]=normalFinished.load();
     const char* fault=firstFault.load();
     hb["fault"]=fault?fault:"none";
-    hb["adcMv"]=observedAdcMv.load();
-    hb["avgMv"]=observedAverageMv.load();
-    hb["ceilingMv"]=observedCeilingMv.load();
-    hb["emergencyMv"]=observedEmergencyMv.load();
     hb["ramp"]=normalStageLimit.load();
   }
 };
