@@ -26,9 +26,10 @@ constexpr uint8_t RAIL_TEST_PIN = HamptonBayBoard::RailEnablePin;
 std::atomic<int> detectedPucks{-2}; // -2 pending; -1 invalid; 0..60 measured
 std::atomic<bool> startupMapSeen{false};
 std::atomic<bool> startupLengthAcked{false};
-std::atomic<bool> standaloneReady{false};
+std::atomic<HamptonBayPeer::Mode> localMode{HamptonBayPeer::Mode::Waiting};
 std::atomic<int> detectedIdleMv{-1}, probeOffMv{-1};
 std::atomic<uint32_t> mapsSeen{0}, acksSeen{0}, lengthSent{0}, uartBytesSeen{0};
+std::atomic<int> lastMapPucks{-1};
 std::atomic<const char*> firstFault{nullptr};
 std::atomic<bool> normalRequested{false}, normalRailActive{false};
 std::atomic<bool> normalRailReady{false}, normalOutputPermit{false}, normalFinished{false};
@@ -291,7 +292,7 @@ void latchNormalFault(const char* reason) {
   normalFinished.store(true); suspendNormalRail(reason); railOff();
 }
 bool peerReady() {
-  return HamptonBayPeer::ready(startupLengthAcked.load(),standaloneReady.load());
+  return HamptonBayPeer::ready(localMode.load());
 }
 void normalRailTask(void*) {
   uint32_t lastOff=millis();
@@ -359,9 +360,12 @@ void startupTask(void*) {
       const int b=Serial1.read();
       if (b<0) break;
       lastByte=millis();
-      if(rxTotal==0) standaloneReady.store(false); // any peer traffic revokes standalone eligibility
+      // Peer traffic is diagnostic only after local rendering ownership is established.
       if (rxTotal++<12) DEBUG_PRINTF_P("HB UART1 byte %02X\n",unsigned(b));
       const auto report=buttons.feed(uint8_t(b));
+      if(report.valid && report.flag==1 && report.type==7 &&
+         report.length>=7 && report.length<=420 && report.length%7==0)
+        lastMapPucks.store(report.length/7);
       if(report.valid && uint32_t(lastByte-lastPacketLog)>=100) {
         lastPacketLog=lastByte;
         // Log only public light state fields for known power/map commands.
@@ -413,9 +417,14 @@ void startupTask(void*) {
     uartBytesSeen.store(rxTotal);
     const int measured=detectedPucks.load();
     const uint32_t now=millis();
-    if(HamptonBayPeer::standalone(measured,rxTotal,uint32_t(now-start)) &&
-       !standaloneReady.exchange(true)) {
-      DEBUG_PRINTLN("HB UART1: absent peer after quiet startup; guarded local control permitted");
+    const auto prior=localMode.load();
+    const auto mode=HamptonBayPeer::step(prior,measured,adcReleased.load(),
+                         startup.lengthAcked,rxTotal,uint32_t(now-start));
+    if(mode!=prior) {
+      localMode.store(mode);
+      DEBUG_PRINTF_P("HB UART1: local mode=%s count=%d rx=%lu mapPucks=%d attempts=%u at %lums\n",
+                     HamptonBayPeer::name(mode),measured,(unsigned long)rxTotal,
+                     lastMapPucks.load(),unsigned(startup.lengthAttempts),(unsigned long)now);
     }
     if (startup.shouldSendLength(measured,now)) {
       sendFrame(HamptonBay::frame(1,3,uint8_t(measured)));
@@ -496,7 +505,7 @@ public:
   void loop() override {}
   void addToJsonInfo(JsonObject& root) override {
     JsonObject hb=root.createNestedObject("hb");
-    hb["diag"]="hb-stock-adc-lifecycle-bench";
+    hb["diag"]="hb-afero-fallback-bench";
     hb["adcReleased"]=adcReleased.load();
     const char* probeWhy=probeFailure.load();
     hb["probeFailure"]=probeWhy?probeWhy:"none";
@@ -516,7 +525,11 @@ public:
     hb["lengthAcks"]=acksSeen.load();
     hb["mapSeen"]=startupMapSeen.load();
     hb["lengthAcked"]=startupLengthAcked.load();
-    hb["standalone"]=standaloneReady.load();
+    const auto mode=localMode.load();
+    hb["standalone"]=HamptonBayPeer::standalone(mode);
+    hb["localReady"]=HamptonBayPeer::ready(mode);
+    hb["localMode"]=HamptonBayPeer::name(mode);
+    hb["lastMapPucks"]=lastMapPucks.load();
     hb["request"]=normalRequested.load();
     hb["railActive"]=normalRailActive.load();
     hb["railReady"]=normalRailReady.load();
