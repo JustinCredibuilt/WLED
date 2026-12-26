@@ -107,7 +107,7 @@ bool beginProbeRail() {
 }
 constexpr uint8_t PROBE_DATA_PIN=HamptonBayBoard::DataPin;
 constexpr uint8_t PROBE_RED=127; // one red channel only; 0x80 produced no response
-constexpr int PROBE_ADC_ENVELOPE_MV=HamptonBayOutput::probeCeilingMv;
+std::atomic<HamptonBayOutput::AdcProfile> sensorProfile{HamptonBayOutput::AdcProfile::Unknown};
 constexpr unsigned PROBE_TIMEOUT_MS=10000;
 std::atomic<bool> probeExpired{false};
 std::atomic<const char*> probeFailure{nullptr};
@@ -180,7 +180,7 @@ HamptonBayLength::Samples probeSamples() {
       if (adc_oneshot_read(currentAdc,CURRENT_ADC_CHANNEL,&raw)!=ESP_OK ||
           raw<0 || raw>=4090 ||
           adc_cali_raw_to_voltage(currentCali,raw,&mv)!=ESP_OK ||
-          mv<0 || mv>PROBE_ADC_ENVELOPE_MV) {
+          mv<0 || mv>HamptonBayOutput::probeCeiling(sensorProfile.load())) {
         railOff();
         probeExpired.store(true);
         noteProbeFailure("adc"); probeTripRaw.store(raw); probeTripMv.store(mv);
@@ -242,7 +242,9 @@ int runProbe() {
     const int offMv=HamptonBayLength::stableMean(unpowered);
     probeOffMv.store(offMv);
     DEBUG_PRINTF_P("HB LENGTH: unpowered baseline=%d mV\n",offMv);
-    if (HamptonBayOutput::railOffBaseline(offMv) && !probeExpired.load() &&
+    const auto profile=HamptonBayOutput::adcProfile(offMv);
+    sensorProfile.store(profile);
+    if (profile!=HamptonBayOutput::AdcProfile::Unknown && !probeExpired.load() &&
         ledc_stop(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,1)==ESP_OK) {
       probePhase.store(2);
       if (settleWithGuard(40) && sendProbe(-1) && settleWithGuard(500)) {
@@ -269,6 +271,9 @@ int runProbe() {
           result={};
         }
         if (result.valid) detectedIdleMv.store(onMv);
+        if(result.valid && result.count && !HamptonBayOutput::profileBaseline(profile,int(result.count),onMv)) {
+          noteProbeFailure("unvalidated profile/count/idle"); result={};
+        }
       }
     }
   }
@@ -336,15 +341,16 @@ void normalGuardTask(void*) {
       vTaskDelay(pdMS_TO_TICKS(10)); continue;
     }
     const int count=detectedPucks.load(), idle=detectedIdleMv.load();
-    if(!HamptonBayOutput::baseline(count,idle)) {latchNormalFault("invalid count/baseline");break;}
-    const int ceiling=HamptonBayOutput::hard(count,idle);
-    const int emergency=HamptonBayOutput::instant(count,idle);
+    const auto profile=sensorProfile.load();
+    if(!HamptonBayOutput::profileBaseline(profile,count,idle)) {latchNormalFault("invalid count/baseline");break;}
+    const int ceiling=HamptonBayOutput::profileHard(profile,count,idle);
+    const int emergency=HamptonBayOutput::profileInstant(profile,count,idle);
     observedCeilingMv.store(ceiling); observedEmergencyMv.store(emergency);
     if (uint32_t(millis()-lastOff)<350) { vTaskDelay(pdMS_TO_TICKS(10));continue; }
     int mv=0;
     const bool offValid=readNormalMv(mv);
     observedAdcMv.store(offValid?mv:-1);
-    if (!offValid||!HamptonBayOutput::railOffBaseline(mv)) {latchNormalFault("invalid unpowered baseline");break;}
+    if (!offValid||HamptonBayOutput::adcProfile(mv)!=profile) {latchNormalFault("invalid unpowered baseline");break;}
     if(!timerStarted) {
       esp_timer_create_args_t args{};
       args.callback=normalWatchdog;args.name="hb-adc-watchdog";
@@ -386,7 +392,15 @@ void normalGuardTask(void*) {
       }
       filteredQ8+=(mv*256-filteredQ8)/8;
       const auto now=millis();
-      if(uint32_t(now-raised)>=100) normalRailReady.store(true);
+      if(uint32_t(now-raised)>=100 && !normalRailReady.load()) {
+        if(profile==HamptonBayOutput::AdcProfile::LowBias && !HamptonBayOutput::profileBaseline(profile,count,int(window.average()))) {
+          latchNormalFault("powered-dark ADC baseline mismatch");break;
+        }
+        normalRailReady.store(true);
+      }
+      if(profile==HamptonBayOutput::AdcProfile::LowBias && normalRailReady.load() && window.average()<40) {
+        latchNormalFault("powered ADC response lost");break;
+      }
       if (int32_t(now-nextAdjust)>=0) {
         normalStageLimit.store(HamptonBayOutput::startupRamp(normalStageLimit.load()));
         nextAdjust=now+100;
@@ -571,7 +585,8 @@ public:
   void loop() override {}
   void addToJsonInfo(JsonObject& root) override {
     JsonObject hb=root.createNestedObject("hb");
-    hb["diag"]="hb-probe-telemetry";
+    hb["diag"]="hb-adc-profile-bench";
+    hb["adcProfile"]=int(sensorProfile.load());
     const char* probeWhy=probeFailure.load();
     hb["probeFailure"]=probeWhy?probeWhy:"none";
     hb["probePhase"]=probePhase.load();

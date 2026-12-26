@@ -40,6 +40,38 @@ constexpr int instant(int count,int idle) {
 // response, rounded up. Below even the 10-puck normal runtime ceiling.
 constexpr int probeCeilingMv=410;
 constexpr bool railOffBaseline(int mv) { return mv>=90 && mv<=125; }
+// Second, factory-confirmed ADC family: 1-2mV unpowered, 50-51mV dark
+// with 20 pucks; red 354, WW 371, CW 366, neutral 583 (peak 616).
+// Treat this as a distinct measured profile rather than adding 110mV.
+// The existing high-bias profile and its envelopes remain unchanged.
+enum class AdcProfile : uint8_t { Unknown, HighBias, LowBias };
+constexpr AdcProfile adcProfile(int off) {
+  return railOffBaseline(off) ? AdcProfile::HighBias :
+         off>=0 && off<=5 ? AdcProfile::LowBias : AdcProfile::Unknown;
+}
+constexpr int probeCeiling(AdcProfile p) {
+  return p==AdcProfile::LowBias ? 200 : probeCeilingMv;
+}
+constexpr bool profileBaseline(AdcProfile p,int count,int idle) {
+  if(p==AdcProfile::HighBias) return baseline(count,idle);
+  // Supervised candidate: normal load validated only for 20 low-bias pucks.
+  // Other lengths can still be probed but cannot energize normal output.
+  return p==AdcProfile::LowBias && count==20 && idle>=40 && idle<=65;
+}
+constexpr int profileHard(AdcProfile p,int count,int idle) {
+  return p==AdcProfile::HighBias ? hard(count,idle) :
+         p==AdcProfile::LowBias && count==20 ? (idle+550<600 ? idle+550:600) : 0;
+}
+constexpr int profileInstant(AdcProfile p,int count,int idle) {
+  return p==AdcProfile::HighBias ? instant(count,idle) :
+         p==AdcProfile::LowBias && count==20 ? (idle+575<625 ? idle+575:625) : 0;
+}
+static_assert(adcProfile(2)==AdcProfile::LowBias && adcProfile(110)==AdcProfile::HighBias);
+static_assert(adcProfile(-1)==AdcProfile::Unknown && adcProfile(6)==AdcProfile::Unknown && adcProfile(89)==AdcProfile::Unknown);
+static_assert(profileBaseline(AdcProfile::LowBias,20,50) && !profileBaseline(AdcProfile::LowBias,20,2));
+static_assert(!profileBaseline(AdcProfile::LowBias,10,25) && !profileBaseline(AdcProfile::LowBias,60,150));
+static_assert(profileHard(AdcProfile::LowBias,20,50)==600 && profileInstant(AdcProfile::LowBias,20,50)==625);
+static_assert(profileHard(AdcProfile::HighBias,20,187)==756 && profileInstant(AdcProfile::HighBias,20,187)==789);
 // Independent ADC-liveness timeout, not a limit on operation duration.
 constexpr uint32_t adcStaleMs=250;
 constexpr bool adcStale(uint32_t now,uint32_t last) { return uint32_t(now-last)>adcStaleMs; }
