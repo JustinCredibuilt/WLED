@@ -25,7 +25,10 @@ constexpr uint8_t RAIL_TEST_PIN = HamptonBayBoard::RailEnablePin;
 std::atomic<int> detectedPucks{-2}; // -2 pending; -1 invalid; 0..60 measured
 std::atomic<bool> startupMapSeen{false};
 std::atomic<bool> startupLengthAcked{false};
-std::atomic<int> detectedIdleMv{-1};
+std::atomic<int> detectedIdleMv{-1}, probeOffMv{-1};
+std::atomic<int> observedAdcMv{-1}, observedAverageMv{-1}, observedCeilingMv{-1}, observedEmergencyMv{-1};
+std::atomic<uint32_t> mapsSeen{0}, acksSeen{0}, lengthSent{0}, uartBytesSeen{0};
+std::atomic<const char*> firstFault{nullptr};
 std::atomic<bool> normalRequested{false}, normalRailActive{false};
 std::atomic<bool> normalRailReady{false}, normalOutputPermit{false}, normalFinished{false};
 // Normal operation is not time-limited. A fault or stale ADC sample latches
@@ -225,6 +228,7 @@ int runProbe() {
       unpowered=probeSamples();
     }
     const int offMv=HamptonBayLength::stableMean(unpowered);
+    probeOffMv.store(offMv);
     DEBUG_PRINTF_P("HB LENGTH: unpowered baseline=%d mV\n",offMv);
     if (HamptonBayOutput::railOffBaseline(offMv) && !probeExpired.load() &&
         ledc_stop(LEDC_LOW_SPEED_MODE,LEDC_CHANNEL_0,1)==ESP_OK) {
@@ -279,6 +283,8 @@ void suspendNormalRail(const char* reason) {
   }
 }
 void latchNormalFault(const char* reason) {
+  const char* expected=nullptr;
+  firstFault.compare_exchange_strong(expected,reason);
   normalFinished.store(true);
   suspendNormalRail(reason);
   // Also deenergize if an enable was in flight at the fault boundary.
@@ -314,9 +320,12 @@ void normalGuardTask(void*) {
     if(!HamptonBayOutput::baseline(count,idle)) {latchNormalFault("invalid count/baseline");break;}
     const int ceiling=HamptonBayOutput::hard(count,idle);
     const int emergency=HamptonBayOutput::instant(count,idle);
+    observedCeilingMv.store(ceiling); observedEmergencyMv.store(emergency);
     if (uint32_t(millis()-lastOff)<350) { vTaskDelay(pdMS_TO_TICKS(10));continue; }
     int mv=0;
-    if (!readNormalMv(mv)||!HamptonBayOutput::railOffBaseline(mv)) {latchNormalFault("invalid unpowered baseline");break;}
+    const bool offValid=readNormalMv(mv);
+    observedAdcMv.store(offValid?mv:-1);
+    if (!offValid||!HamptonBayOutput::railOffBaseline(mv)) {latchNormalFault("invalid unpowered baseline");break;}
     if(!timerStarted) {
       esp_timer_create_args_t args{};
       args.callback=normalWatchdog;args.name="hb-adc-watchdog";
@@ -342,13 +351,17 @@ void normalGuardTask(void*) {
     while(normalRailActive.load()&&!normalFinished.load()) {
       if(!normalRequested.load()) {suspendNormalRail("user OFF");lastOff=millis();break;}
       if(!startupLengthAcked.load()) {latchNormalFault("Afero acknowledgement lost");break;}
-      if(!readNormalMv(mv)||mv>emergency) {
+      const bool sampleValid=readNormalMv(mv);
+      observedAdcMv.store(sampleValid?mv:-1);
+      if(!sampleValid||mv>emergency) {
         DEBUG_PRINTF_P("HB NORMAL: instantaneous ADC guard sample %d mV\n",mv);
         latchNormalFault("ADC invalid or emergency ceiling exceeded");break;
       }
       lastHealthyAdcMs.store(millis());
       if(mv>peak) peak=mv;
-      if(window.push(unsigned(mv),unsigned(ceiling))) {
+      const bool exceeded=window.push(unsigned(mv),unsigned(ceiling));
+      observedAverageMv.store(int(window.average()));
+      if(exceeded) {
         DEBUG_PRINTF_P("HB NORMAL: sustained ADC guard avg=%u peak=%d mV\n",window.average(),peak);
         latchNormalFault("sustained ADC envelope exceeded");break;
       }
@@ -421,6 +434,7 @@ void startupTask(void*) {
       }
       switch (p.feed(uint8_t(b))) {
         case HamptonBay::Message::Map:
+          mapsSeen.fetch_add(1);
           startup.onMap();
           startupLengthAcked.store(startup.lengthAcked);
           sendFrame(HamptonBay::frame(2,7));
@@ -441,6 +455,7 @@ void startupTask(void*) {
           DEBUG_PRINTLN("HB UART1: power-on unsupported; WLED local control only");
           break;
         case HamptonBay::Message::LengthAck:
+          acksSeen.fetch_add(1);
           startup.onLengthAck();
           startupLengthAcked.store(startup.lengthAcked);
           DEBUG_PRINTF_P("HB UART1: length ACK at %lums\n",(unsigned long)millis());
@@ -450,11 +465,13 @@ void startupTask(void*) {
         default: break;
       }
     }
+    uartBytesSeen.store(rxTotal);
     const int measured=detectedPucks.load();
     const uint32_t now=millis();
     if (startup.shouldSendLength(measured,now)) {
       sendFrame(HamptonBay::frame(1,3,uint8_t(measured)));
       startup.onLengthSent(now);
+      lengthSent.fetch_add(1);
       DEBUG_PRINTF_P("HB UART1: measured length report count=%d attempt=%u at %lums\n",
                      measured,unsigned(startup.lengthAttempts),(unsigned long)now);
     }
@@ -516,10 +533,46 @@ void HamptonBayBoard::begin() {
   DEBUG_PRINTLN("HB UART1: listening before puck detection");
   detectedPucks.store(runProbe());
   if (HamptonBayOutput::allowed(detectedPucks.load()) && xTaskCreate(normalGuardTask,"HB-Guard",3072,nullptr,3,nullptr)!=pdPASS) {
-    normalFinished.store(true);
+    latchNormalFault("guard task failed");
     DEBUG_PRINTLN("HB OUTPUT: guard task failed, rail stays OFF");
   }
   DEBUG_PRINTF_P("HB UART1: probe published %d at %lums\n",
                  detectedPucks.load(),(unsigned long)millis());
+}
+
+namespace {
+class HamptonBayStatus : public Usermod {
+public:
+  void setup() override {}
+  void loop() override {}
+  void addToJsonInfo(JsonObject& root) override {
+    JsonObject hb=root.createNestedObject("hb");
+    hb["diag"]="hb-status-v1";
+    hb["count"]=detectedPucks.load();
+    hb["probeOffMv"]=probeOffMv.load();
+    hb["idleMv"]=detectedIdleMv.load();
+    hb["probeExpired"]=probeExpired.load();
+    hb["uartBytes"]=uartBytesSeen.load();
+    hb["maps"]=mapsSeen.load();
+    hb["lengthReports"]=lengthSent.load();
+    hb["lengthAcks"]=acksSeen.load();
+    hb["mapSeen"]=startupMapSeen.load();
+    hb["lengthAcked"]=startupLengthAcked.load();
+    hb["request"]=normalRequested.load();
+    hb["railActive"]=normalRailActive.load();
+    hb["railReady"]=normalRailReady.load();
+    hb["permit"]=normalOutputPermit.load();
+    hb["faulted"]=normalFinished.load();
+    const char* fault=firstFault.load();
+    hb["fault"]=fault?fault:"none";
+    hb["adcMv"]=observedAdcMv.load();
+    hb["avgMv"]=observedAverageMv.load();
+    hb["ceilingMv"]=observedCeilingMv.load();
+    hb["emergencyMv"]=observedEmergencyMv.load();
+    hb["ramp"]=normalStageLimit.load();
+  }
+};
+static HamptonBayStatus hbStatus;
+REGISTER_USERMOD(hbStatus);
 }
 #endif
